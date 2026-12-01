@@ -4,7 +4,7 @@
  * 输入与 docx.js 的 buildDocx 相同：{ title, subtitle, blocks, createdAt }。
  * 输出一个 store 模式的 EPUB（ZIP），图片内嵌，不依赖任何第三方库。
  */
-import { escapeXml, zipStore } from './docx.js';
+import { escapeXml, sanitizeColor, zipStore } from './docx.js';
 
 const MIME = {
   'image/jpeg': 'jpg',
@@ -56,13 +56,32 @@ function isoDate(value) {
 }
 
 /** 行内 markdown 的最小实现：粗体、斜体、删除线、行内代码。 */
+function markupEscaped(text) {
+  let result = escapeXml(text);
+  result = result.replace(/`([^`]+)`/g, '<code>$1</code>');
+  result = result.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  result = result.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  result = result.replace(/~~([^~]+)~~/g, '<s>$1</s>');
+  return result;
+}
+
+/** 保留清洗阶段识别出的安全文字颜色，其余文本先转义再套 markdown。 */
 function inlineMarkup(raw) {
-  let text = escapeXml(raw);
-  text = text.replace(/`([^`]+)`/g, '<code>$1</code>');
-  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-  text = text.replace(/~~([^~]+)~~/g, '<s>$1</s>');
-  return text;
+  const source = String(raw ?? '');
+  const colorRe = /<span data-bbi-color="([^"]+)">([\s\S]*?)<\/span>/gi;
+  const parts = [];
+  let cursor = 0;
+  let match;
+
+  while ((match = colorRe.exec(source)) !== null) {
+    if (match.index > cursor) parts.push(markupEscaped(source.slice(cursor, match.index)));
+    const color = sanitizeColor(match[1]);
+    if (color) parts.push(`<span style="color:${color}">${inlineMarkup(match[2])}</span>`);
+    else parts.push(inlineMarkup(match[2]));
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < source.length) parts.push(markupEscaped(source.slice(cursor)));
+  return parts.join('');
 }
 
 /** 把一段正文转成 XHTML 段落；支持标题、列表、引用、分隔线。 */

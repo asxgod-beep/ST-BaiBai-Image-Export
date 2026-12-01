@@ -937,7 +937,7 @@ function collectFloors(ctx, options = {}) {
 
     for (let seq = 0; seq < tags.length; seq++) {
       const tag = tags[seq];
-      const before = sanitizeMessageText(bodyText.slice(cursor, tag.index));
+      const before = sanitizeMessageText(bodyText.slice(cursor, tag.index), { preserveColor: options.format === 'epub' });
       if (before) blocks.push({ type: 'text', text: before });
       const entry = pickImageEntry(store, swipeId, tag.raw, seq);
       if (entry) {
@@ -947,7 +947,7 @@ function collectFloors(ctx, options = {}) {
       cursor = tag.end;
     }
 
-    const tail = sanitizeMessageText(bodyText.slice(cursor));
+    const tail = sanitizeMessageText(bodyText.slice(cursor), { preserveColor: options.format === 'epub' });
     if (tail) blocks.push({ type: 'text', text: tail });
     if (!blocks.length) continue;
 

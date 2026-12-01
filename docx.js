@@ -156,8 +156,75 @@ export function escapeXml(value) {
 const HTML_TAGS =
   /<\/?(?:br|p|div|span|font|strong|b|em|i|u|s|del|ins|strike|small|big|center|table|thead|tbody|tr|td|th|ul|ol|li|hr|h[1-6]|img|a|blockquote|code|pre|sup|sub|details|summary|style|script|iframe|audio|video|source|section|article|header|footer|nav|aside|figure|figcaption|label|button|input|textarea|select|option|time|mark|marquee)\b[^>]*>/gi;
 
-export function sanitizeMessageText(raw) {
+/** 只放行 EPUB/OOXML 里常见且不会注入样式声明的颜色值。 */
+const SAFE_COLOR_RE =
+  /^(?:#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\)|[a-zA-Z]{3,20}(?:-[a-zA-Z0-9]+)*)$/;
+
+export function sanitizeColor(value) {
+  const color = String(value ?? '').trim().toLowerCase();
+  return SAFE_COLOR_RE.test(color) ? color : '';
+}
+
+function colorFromOpeningTag(tagText) {
+  const attribute = /\bcolor\s*=\s*["']?([^"'\s>]+)/i.exec(tagText);
+  if (attribute) {
+    const color = sanitizeColor(attribute[1]);
+    if (color) return color;
+  }
+  const style = /\bstyle\s*=\s*"([^"]*)"|\bstyle\s*=\s*'([^']*)'/i.exec(tagText);
+  if (style) {
+    const declaration = style[1] || style[2] || '';
+    const color = /color\s*:\s*([^;]+)/i.exec(declaration);
+    if (color) {
+      const safe = sanitizeColor(color[1]);
+      if (safe) return safe;
+    }
+  }
+  return '';
+}
+
+/** 把 font / span / 自定义 color 标签统一成内部安全占位标签。 */
+function normalizeColorMarkup(text) {
+  let result = String(text ?? '');
+
+  result = result.replace(
+    /<color(?:\s+color\s*=\s*|=)\s*["']?([^"'\s>]+)["']?>([\s\S]*?)<\/color\s*>/gi,
+    (_, color, inner) => {
+      const safe = sanitizeColor(color);
+      return safe ? `<span data-bbi-color="${safe}">${inner}</span>` : inner;
+    },
+  );
+
+  result = result.replace(/<font\b[^>]*>([\s\S]*?)<\/font\s*>/gi, (whole, inner) => {
+    const tag = whole.slice(0, whole.indexOf('>') + 1);
+    const safe = colorFromOpeningTag(tag);
+    return safe ? `<span data-bbi-color="${safe}">${inner}</span>` : inner;
+  });
+
+  result = result.replace(/<span\b[^>]*>([\s\S]*?)<\/span\s*>/gi, (whole, inner) => {
+    const tag = whole.slice(0, whole.indexOf('>') + 1);
+    const safe = colorFromOpeningTag(tag);
+    return safe ? `<span data-bbi-color="${safe}">${inner}</span>` : inner;
+  });
+
+  return result;
+}
+
+export function sanitizeMessageText(raw, options = {}) {
   let text = String(raw ?? '');
+  const preserveColor = options.preserveColor === true;
+  text = normalizeColorMarkup(text);
+
+  const protectedColors = [];
+  if (preserveColor) {
+    text = text.replace(/<span data-bbi-color="([^"]+)">([\s\S]*?)<\/span>/gi, (_, color, inner) => {
+      const safe = sanitizeColor(color);
+      if (!safe) return inner;
+      protectedColors.push({ color: safe, inner: sanitizeMessageText(inner) });
+      return `\0color-${protectedColors.length - 1}\0`;
+    });
+  }
+
   // 先把 <br> 和块级标签变成换行，再剥掉其余标签
   text = text.replace(/<br\s*\/?>/gi, '\n');
   text = text.replace(/<\/?(?:div|p|li|tr|h[1-6])\b[^>]*>/gi, '\n');
@@ -173,6 +240,14 @@ export function sanitizeMessageText(raw) {
     .replace(/&#0?39;/gi, "'")
     .replace(/&apos;/gi, "'")
     .replace(/&amp;/gi, '&');
+
+  if (preserveColor) {
+    text = text.replace(/\0color-(\d+)\0/g, (_, index) => {
+      const item = protectedColors[Number(index)];
+      return item ? `<span data-bbi-color="${item.color}">${item.inner}</span>` : '';
+    });
+  }
+
   return text.replace(/\r\n?/g, '\n').replace(/[ \t]+$/gm, '').trim();
 }
 
