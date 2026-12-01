@@ -55,13 +55,30 @@ function isoDate(value) {
   return new Date(value).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+/** 把中文弯引号、直角括号对话包成 q 元素；英文直引号在转义前用占位符处理。 */
+function wrapQuotes(text) {
+  let result = text;
+  result = result.replace(/“([^”\n]+)”/g, '<q>$1</q>');
+  result = result.replace(/「([^」\n]+)」/g, '<q>$1</q>');
+  result = result.replace(/『([^』\n]+)』/g, '<q>$1</q>');
+  return result;
+}
+
 /** 行内 markdown 的最小实现：粗体、斜体、删除线、行内代码。 */
 function markupEscaped(text) {
-  let result = escapeXml(text);
+  const straightQuotes = [];
+  const source = String(text ?? '').replace(/"([^"\n]+)"/g, (_, inner) => {
+    straightQuotes.push(inner);
+    return `__BBI_Q_${straightQuotes.length - 1}__`;
+  });
+
+  let result = escapeXml(source);
   result = result.replace(/`([^`]+)`/g, '<code>$1</code>');
   result = result.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   result = result.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   result = result.replace(/~~([^~]+)~~/g, '<s>$1</s>');
+  result = result.replace(/__BBI_Q_(\d+)__/g, (_, index) => `<q>${markupEscaped(straightQuotes[Number(index)])}</q>`);
+  result = wrapQuotes(result);
   return result;
 }
 
@@ -314,6 +331,7 @@ h3, h4, h5, h6 { line-height: 1.4; }
 p { margin: 0.55em 0; text-indent: 1.2em; }
 p.note, p.meta, p.subtitle, .floor-meta { text-indent: 0; color: #777; font-size: 0.9em; }
 blockquote { margin: 0.8em 0; padding-left: 0.8em; border-left: 3px solid #999; color: #444; }
+q { quotes: none; }
 ul { margin: 0.6em 0 0.6em 1.4em; }
 li { margin: 0.2em 0; }
 code { font-family: monospace; background: #f3f3f3; padding: 0 0.2em; }

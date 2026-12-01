@@ -1386,7 +1386,7 @@ function renderPanelTagChips(panel, settingKey) {
   const host = panel.querySelector(`[data-chip-group="${settingKey}"]`);
   if (!input || !host) return;
 
-  const inventory = scanTagInventory(getContext()?.chat);
+  const inventory = scanTagInventory(getContext()?.chat ?? []);
   const selected = new Set(parseTagList(input.value));
   const chips = inventory.tags.map(item => `
     <button type="button" class="bbi-export-panel__chip ${selected.has(item.key) ? 'is-active' : ''}"
@@ -1394,6 +1394,24 @@ function renderPanelTagChips(panel, settingKey) {
       <code>&lt;${escapeHtml(item.name)}&gt;</code><em>${item.count} 次</em>
     </button>`).join('');
   host.innerHTML = chips || '<span class="bbi-export-panel__chips-empty">当前聊天没有检测到可快捷选择的标签。</span>';
+}
+
+function refreshPanelChips() {
+  const panel = document.getElementById(PANEL_ID);
+  if (panel) renderPanelTagChips(panel, 'excludeTags');
+}
+
+function registerPanelEvents(ctx) {
+  try {
+    const source = ctx?.eventSource;
+    const types = ctx?.eventTypes || ctx?.event_types;
+    if (!source?.on || !types) return;
+    for (const eventName of ['CHAT_CHANGED', 'MESSAGE_RECEIVED', 'MESSAGE_SENT']) {
+      if (types[eventName]) source.on(types[eventName], refreshPanelChips);
+    }
+  } catch (error) {
+    console.warn('[BBI 导出] 面板标签刷新事件注册失败', error);
+  }
 }
 
 function injectSettingsPanel() {
@@ -1455,6 +1473,10 @@ function injectSettingsPanel() {
     writeSetting('excludeTags', input.value.trim());
     renderPanelTagChips(panel, 'excludeTags');
   });
+  // 面板可能在聊天加载前就注入了；鼠标移入、聚焦或再次点击面板时重新扫描当前聊天。
+  panel.addEventListener('pointerenter', () => renderPanelTagChips(panel, 'excludeTags'));
+  panel.addEventListener('focusin', () => renderPanelTagChips(panel, 'excludeTags'));
+  panel.addEventListener('click', () => renderPanelTagChips(panel, 'excludeTags'));
   renderPanelTagChips(panel, 'excludeTags');
 
   panel.querySelector(`#${RUN_BUTTON_ID}`)?.addEventListener('click', () => {
@@ -1558,6 +1580,7 @@ function init() {
   if (!ctx) return;
 
   if (!commandsRegistered) commandsRegistered = registerSlashCommand();
+  registerPanelEvents(ctx);
 
   const panelReady = injectSettingsPanel();
   const menuReady = injectMenuButton();
