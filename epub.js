@@ -173,6 +173,19 @@ function renderBlocks(blocks, imageNames) {
   return parts.join('\n');
 }
 
+/** 把酒馆主题里的斜体/引用颜色转成 EPUB 可识别的安全 CSS。 */
+function themeColorCss(theme = {}) {
+  const em = sanitizeColor(theme.em);
+  const quote = sanitizeColor(theme.quote);
+  const rules = [];
+  if (em) rules.push(`em, i { color: ${em}; }`);
+  if (quote) {
+    rules.push(`q, blockquote, blockquote p { color: ${quote}; border-left-color: ${quote}; }`);
+    rules.push(`q em, blockquote em { color: inherit; }`);
+  }
+  return rules.length ? `\n${rules.join('\n')}` : '';
+}
+
 function chapterXhtml(title, body, lang = 'zh-CN') {
   return `<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
@@ -188,7 +201,7 @@ ${body}
 </html>`;
 }
 
-export function buildEpub({ title, subtitle = '', blocks = [], createdAt = new Date() }) {
+export function buildEpub({ title, subtitle = '', blocks = [], createdAt = new Date(), themeColors = {} }) {
   const now = isoDate(createdAt);
   const bookTitle = String(title || '柏宝绘 · 图文导出');
   const images = [];
@@ -307,7 +320,7 @@ code { font-family: monospace; background: #f3f3f3; padding: 0 0.2em; }
 figure { margin: 1.2em 0; text-align: center; page-break-inside: avoid; }
 img { max-width: 100%; height: auto; }
 figcaption { margin-top: 0.35em; color: #666; font-size: 0.85em; text-align: left; }
-hr { border: none; border-top: 1px solid #bbb; margin: 1.4em 0; }`;
+hr { border: none; border-top: 1px solid #bbb; margin: 1.4em 0; }${themeColorCss(themeColors)}`;
 
   const entries = [
     { name: 'mimetype', data: new Uint8Array([...new TextEncoder().encode('application/epub+zip')]) },

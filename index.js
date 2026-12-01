@@ -21,7 +21,7 @@
  * 再以 base64 之外的原生二进制写进 docx（docx 内部本来就是 ZIP，不需要再编码）。
  */
 
-import { buildDocx, sanitizeMessageText } from './docx.js';
+import { buildDocx, sanitizeColor, sanitizeMessageText } from './docx.js';
 import { buildEpub } from './epub.js';
 
 const SETTINGS_KEY = 'baibai_image_export';
@@ -87,6 +87,26 @@ function writeSetting(key, value) {
   settings[key] = value;
   ctx.extensionSettings[SETTINGS_KEY] = settings;
   ctx.saveSettingsDebounced?.();
+}
+
+/** 读取酒馆主题里的斜体/引用颜色；消息原文不带色值时，颜色来自主题设置。 */
+function readThemeColors(ctx = getContext()) {
+  const powerUser = ctx?.powerUserSettings || {};
+  let rootVariables = {};
+  try {
+    const rootStyle = getComputedStyle(document.documentElement);
+    rootVariables = {
+      em: rootStyle.getPropertyValue('--SmartThemeEmColor').trim(),
+      quote: rootStyle.getPropertyValue('--SmartThemeQuoteColor').trim(),
+    };
+  } catch {
+    rootVariables = {};
+  }
+  const pick = (settingKey, fallback) => sanitizeColor(powerUser[settingKey] || fallback);
+  return {
+    em: pick('italics_text_color', rootVariables.em),
+    quote: pick('quote_text_color', rootVariables.quote),
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -1256,7 +1276,7 @@ async function exportAll() {
     const subtitle = `${stats.floors} 个 AI 楼层 · ${stats.images} 张配图 · ${formatDateTime(now)}`;
 
     const bytes = format === 'epub'
-      ? buildEpub({ title, subtitle, blocks, createdAt: now })
+      ? buildEpub({ title, subtitle, blocks, createdAt: now, themeColors: readThemeColors(ctx) })
       : buildDocx({ title, subtitle, blocks, createdAt: now });
     const extension = format === 'epub' ? '.epub' : '.docx';
     const filename = `柏宝绘_${safeFileName(characterName)}_图文_${formatStamp(now)}${extension}`;
