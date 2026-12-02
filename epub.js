@@ -55,12 +55,12 @@ function isoDate(value) {
   return new Date(value).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** 把中文弯引号、直角括号对话包成 q 元素；英文直引号在转义前用占位符处理。 */
+/** 把中文弯引号、直角括号对话包成 q 元素；定界引号本身随原文一起保留。 */
 function wrapQuotes(text) {
   let result = text;
-  result = result.replace(/“([^”\n]+)”/g, '<q>$1</q>');
-  result = result.replace(/「([^」\n]+)」/g, '<q>$1</q>');
-  result = result.replace(/『([^』\n]+)』/g, '<q>$1</q>');
+  result = result.replace(/“([^”\n]+)”/g, '<q>“$1”</q>');
+  result = result.replace(/「([^」\n]+)」/g, '<q>「$1」</q>');
+  result = result.replace(/『([^』\n]+)』/g, '<q>『$1』</q>');
   return result;
 }
 
@@ -77,7 +77,10 @@ function markupEscaped(text) {
   result = result.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   result = result.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   result = result.replace(/~~([^~]+)~~/g, '<s>$1</s>');
-  result = result.replace(/__BBI_Q_(\d+)__/g, (_, index) => `<q>${markupEscaped(straightQuotes[Number(index)])}</q>`);
+  result = result.replace(
+    /__BBI_Q_(\d+)__/g,
+    (_, index) => `<q>&quot;${markupEscaped(straightQuotes[Number(index)])}&quot;</q>`,
+  );
   result = wrapQuotes(result);
   return result;
 }

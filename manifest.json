@@ -3,10 +3,10 @@
   "loading_order": 101,
   "requires": [],
   "optional": [],
-  "js": "index.js?ver=1.4.15",
-  "css": "style.css?ver=1.4.15",
+  "js": "index.js?ver=1.4.16",
+  "css": "style.css?ver=1.4.16",
   "author": "柏柏",
-  "version": "1.4.15",
+  "version": "1.4.16",
   "auto_update": false,
   "minimum_client_version": "1.12.13"
 }
