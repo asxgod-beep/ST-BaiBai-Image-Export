@@ -91,6 +91,7 @@
   font-size: 12px;
   cursor: pointer;
   user-select: none;
+  pointer-events: auto;
 }
 
 .bbi-export-panel__chip:hover {

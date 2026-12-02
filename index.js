@@ -5,7 +5,7 @@
  *
  * 数据来源（只读，不写任何聊天记录）：
  * - 正文：`chat[i].mes`（当前 swipe 的那一份），默认**只取正文段**：
- *   先整块剥掉思维链 / 吐槽 / 状态类标签，再以 `【 时间 】` 行作为正文起点；
+ *   先整块剥掉思维链 / 吐槽 / 状态 / 变量补丁类标签，再清掉首尾残留外壳；
  * - 配图：正文里的 `<bbi_image>…</bbi_image>` 标签 + `chat[i].extra.bbiImage`
  *   （`{ [swipeId]: { [promptHash]: Entry[] } }`，与柏宝绘卡片同源）
  *
@@ -244,6 +244,7 @@ const META_TAG_KEYWORDS = [
   'tucao', 'comment', 'commentary', 'meta', 'memo', 'memory', 'summary', 'note', 'notes', 'outline',
   'status', 'state', 'progress', 'event', 'instruction', 'rules', 'rule', 'suggestion', 'options', 'choices',
   'scratchpad', 'brainstorm', 'director', 'debug', 'log', 'system',
+  'patch', 'variable', 'edit', 'editor', 'json', 'timeline', 'chronicle', 'record', 'archive',
 ];
 
 const META_TAG_EXACT = new Set([
@@ -255,7 +256,9 @@ const META_TAG_EXACT = new Set([
   'violence_restriction_removal', 'content_will_autonomy', 'date', 'location', 'user_input',
   'history', 'admin', 'character', 'narrative_config', 'writing_style', 'writing_guidance', 'ban',
   'details',
+  'jsonpatch', 'updatevariable', 'izumiedit', 'update', 'patch', 'variable', 'editor', 'edit', 'record',
   '思考', '规划', '计划', '吐槽', '备注', '状态', '进度', '事件', '记忆', '总结', '大纲', '设定', '指令', '系统', '草稿',
+  '时间线', '纪事', '备忘', '地理', '位置',
 ]);
 
 /** 这些是「思维链容器」：即使只出现闭合标签（模型漏写开标签），也能从开头整段切掉。 */
@@ -266,7 +269,7 @@ const PLANNING_CONTAINER_NAMES = new Set([
 
 /** 这些名字更像「正文容器」，遇到时解开外壳而不是整块丢掉。 */
 const BODY_TAG_NAMES = new Set([
-  'body', 'content', 'text', 'story', 'narrative', 'main', '正文', '内容', '剧情', '故事', '本文', '小说',
+  'body', 'content', 'text', 'story', 'narrative', 'main', '正文', '内容', '剧情', '故事', '本文', '小说', '原文', '新文',
 ]);
 
 /** 属于排版/展示的 HTML 标签，任何时候都不能当成「非正文块」删掉。 */
@@ -327,7 +330,7 @@ function unwrapBodyTags(text) {
   return result;
 }
 
-/** 时间戳切点落在容器内部时，结尾会剩一个 `</正文>`，这里清掉。 */
+/** 正文容器被解开后，结尾可能残留一个 `</正文>`，这里清掉。 */
 function stripBodyWrapperTags(text) {
   return text.replace(new RegExp(`</(?:${BODY_TAG_PATTERN})[^>]*>`, 'gi'), '');
 }
@@ -401,6 +404,15 @@ function removeOrphanMetaBlocks(text, extraNames = [], keepNames = new Set()) {
   const extra = new Set(extraNames);
   let result = text;
 
+  const hasOpenTag = name => new RegExp(`<${escapeRegExp(name)}(?:[ \\t][^>]*)?>`, 'i').test(result);
+  const removeStandaloneClose = () => {
+    const standaloneCloseRe = new RegExp(`^[ \\t]*</(${TAG_NAME_PATTERN})>[ \\t]*$`, 'gmi');
+    result = result.replace(standaloneCloseRe, (whole, name) => {
+      if (!isMetaTagName(name, extra, keepNames) || hasOpenTag(name)) return whole;
+      return '';
+    });
+  };
+
   // 1a) 思维链容器：闭合标签可能粘在文字末尾（`开始写！</konatan_planning~>`），允许行内匹配
   const inlineCloseRe = new RegExp(`</(${TAG_NAME_PATTERN})[^>]*>`, 'gi');
   let bestEnd = -1;
@@ -408,25 +420,29 @@ function removeOrphanMetaBlocks(text, extraNames = [], keepNames = new Set()) {
   while ((match = inlineCloseRe.exec(result)) !== null) {
     const name = match[1];
     if (!PLANNING_CONTAINER_NAMES.has(normalizeTagName(name))) continue;
-    const openRe = new RegExp(`<${escapeRegExp(name)}(?:[ \\t][^>]*)?>`, 'i');
-    if (openRe.test(result)) continue;
+    if (hasOpenTag(name)) continue;
     const end = match.index + match[0].length;
     if (end <= result.length * 0.7) bestEnd = Math.max(bestEnd, end);
   }
   if (bestEnd > 0) result = result.slice(bestEnd).replace(/^[ \t\r\n]+/, '');
 
-  // 1b) 其他元信息标签：只认独占一行的孤儿闭合标签
+  // 1b) 独占一行的孤儿闭合标签：开头出现说明前面是被截断的元信息块，切到该标签末尾；
+  //     靠后出现则保留前面的正文，只摘掉这半个标签。
   const lineCloseRe = new RegExp(`^[ \\t]*<\\/(${TAG_NAME_PATTERN})>[ \\t]*$`, 'gmi');
-  bestEnd = -1;
+  let prefixEnd = 0;
+  let suffixStart = -1;
   while ((match = lineCloseRe.exec(result)) !== null) {
     const name = match[1];
-    if (!isMetaTagName(name, extra, keepNames)) continue;
-    const openRe = new RegExp(`<${escapeRegExp(name)}(?:[ \\t][^>]*)?>`, 'i');
-    if (openRe.test(result)) continue;
+    if (!isMetaTagName(name, extra, keepNames) || hasOpenTag(name)) continue;
     const end = match.index + match[0].length;
-    if (end <= result.length * 0.7) bestEnd = Math.max(bestEnd, end);
+    if (match.index <= result.length * 0.25) {
+      prefixEnd = Math.max(prefixEnd, end);
+    } else {
+      suffixStart = suffixStart === -1 ? match.index : Math.min(suffixStart, match.index);
+    }
   }
-  if (bestEnd > 0) result = result.slice(bestEnd).replace(/^[ \t\r\n]+/, '');
+  if (prefixEnd > 0) result = result.slice(prefixEnd).replace(/^[ \t\r\n]+/, '');
+  if (suffixStart >= 0) result = result.slice(0, suffixStart).replace(/[ \t\r\n]+$/, '');
 
   // 2) 孤儿开标签：行首出现 `<name>` 但后面没有闭合，且位置靠后（>55%），切到结尾
   const tailLength = result.length;
@@ -445,17 +461,11 @@ function removeOrphanMetaBlocks(text, extraNames = [], keepNames = new Set()) {
 
   // 3) 落在正文末尾的孤儿闭合标签（`</tucao>`、`</progress>`）：正文已经写完了，
   //    只把标签本身摘掉，不能因为它位置靠后就把前面的正文截掉。
-  const standaloneCloseRe = new RegExp(`^[ \\t]*</(${TAG_NAME_PATTERN})>[ \\t]*$`, 'gmi');
-  result = result.replace(standaloneCloseRe, (whole, name) => {
-    if (!isMetaTagName(name, extra, keepNames)) return whole;
-    const paired = new RegExp(`<${escapeRegExp(name)}(?:[ \\t][^>]*)?>`, 'i').test(result);
-    return paired ? whole : '';
-  });
+  removeStandaloneClose();
   const tailCloseRe = new RegExp(`</(${TAG_NAME_PATTERN})>[ \\t]*$`, 'i');
   const tailMatch = tailCloseRe.exec(result);
-  if (tailMatch && isMetaTagName(tailMatch[1], extra, keepNames)) {
-    const paired = new RegExp(`<${escapeRegExp(tailMatch[1])}(?:[ \\t][^>]*)?>`, 'i').test(result);
-    if (!paired) result = result.slice(0, tailMatch.index).replace(/[ \t]+$/, '');
+  if (tailMatch && isMetaTagName(tailMatch[1], extra, keepNames) && !hasOpenTag(tailMatch[1])) {
+    result = result.slice(0, tailMatch.index).replace(/[ \t]+$/, '');
   }
 
   return result;
@@ -485,7 +495,15 @@ function stripPromptEchoLines(text) {
   return lines.filter(line => !echoRe.test(line.trim())).join('\n');
 }
 
-/** 没有时间戳时，删掉开头的未知标签块；遇到 `<正文>` 这类容器则解开保留内容。 */
+/** 清掉被标签块一起留下的裸 JSON 括号、逗号和引号行；这些行不会是小说正文。 */
+function stripJsonArtifacts(text) {
+  const lines = text.split('\n');
+  while (lines.length && /^[ \t]*[{}\[\],:]*[ \t]*$/.test(lines[0])) lines.shift();
+  while (lines.length && /^[ \t]*[{}\[\],:]*[ \t]*$/.test(lines[lines.length - 1])) lines.pop();
+  return lines.join('\n');
+}
+
+/** 删掉开头的未知标签块；遇到 `<正文>` 这类容器则解开保留内容。 */
 function stripLeadingBlocks(text, keepNames = new Set()) {
   let result = text.replace(/^[ \t\r\n]+/, '');
 
@@ -534,12 +552,11 @@ function stripTrailingBlocks(text, keepNames = new Set()) {
 /**
  * 正文提取（默认开启）：
  * 1. 可选「正文标签」优先取内层；
- * 2. 整块剥掉思维链 / 吐槽 / 状态类标签；
- * 3. 以开头的 `【 时间 】` 行作为正文起点（兼容 `### 【 … 】`）；
- * 4. 没有时间戳就丢掉开头残留的未知标签块；
- * 5. 再剥掉结尾的状态块，压缩多余空行。
+ * 2. 整块剥掉思维链 / 吐槽 / 状态 / 变量补丁类标签；
+ * 3. 丢掉开头和结尾残留的未知标签块；
+ * 4. 清掉裸 JSON 括号和提示词复述行，压缩多余空行。
  *
- * 时间戳只在开头 800 字符里找，避免正文中间的 `【 场景 】` 把前半段切掉。
+ * 时间行只是正文里可能出现的内容，不再作为固定起点；正文从哪开始，由标签块边界和 prose 判断。
  */
 function extractBody(raw, options = {}) {
   let text = String(raw ?? '').replace(/\r\n?/g, '\n');
@@ -557,12 +574,10 @@ function extractBody(raw, options = {}) {
   text = removeMetaBlocks(text, parseTagList(options.excludeTags), keepNames);
   text = unwrapBodyTags(text);
   text = unwrapUnknownWrappers(text, keepNames);
-
-  const head = text.slice(0, 800);
-  const stamp = /^[ \t]*(?:#{1,6}[ \t]*)?【[^】\n]{1,80}】[ \t]*$/m.exec(head);
-  text = stamp ? text.slice(stamp.index) : stripLeadingBlocks(text, keepNames);
+  text = stripLeadingBlocks(text, keepNames);
 
   text = stripBodyWrapperTags(stripTrailingBlocks(text, keepNames));
+  text = stripJsonArtifacts(text);
   text = stripPromptEchoLines(text);
   return text
     .replace(/^(?:[-*_]{3,}[ \t]*\n)+/, '')
@@ -600,27 +615,9 @@ function scanTagInventory(input) {
     const mes = String(message.mes || '');
     const firstContent = Math.max(0, mes.search(/\S/));
     const trimmedEnd = mes.replace(/\s+$/, '').length;
-    const openRe = new RegExp(`<(${TAG_NAME_PATTERN})(?:[ \\t][^>]*)?>`, 'g');
-    let match;
-
-    while ((match = openRe.exec(mes)) !== null) {
-      const name = match[1];
+    const registerTag = (name, inner, start, end) => {
       const normalized = normalizeTagName(name);
-      const closeRe = new RegExp(`</${escapeRegExp(name)}[^>]*>`, 'i');
-      const close = closeRe.exec(mes.slice(openRe.lastIndex));
-      if (!close) continue;
-
-      const end = openRe.lastIndex + close.index + close[0].length;
-      const inner = mes.slice(openRe.lastIndex, openRe.lastIndex + close.index);
-
-      if (normalized === 'bbi_image') {
-        imageBlocks += 1;
-        openRe.lastIndex = end;
-        continue;
-      }
-      if (HTML_TAG_NAMES.has(normalized)) continue;
-      // 思维链/状态块整块跳过（里面的示例标签不参与清单）；正文容器则继续往里扫描
-      if (isMetaTagName(name, new Set())) openRe.lastIndex = end;
+      if (normalized === 'bbi_image' || HTML_TAG_NAMES.has(normalized)) return;
 
       const item = tags.get(normalized) || {
         key: normalized,
@@ -638,12 +635,42 @@ function scanTagInventory(input) {
       item.chars += inner.length;
       item.containsStamp ||= /^[ \t]*(?:#{1,6}[ \t]*)?【[^】\n]{1,80}】[ \t]*$/m.test(inner);
       item.containsImage ||= /<bbi_image/i.test(inner);
-      item.edge ||= match.index <= firstContent || end >= trimmedEnd;
+      item.edge ||= start <= firstContent || end >= trimmedEnd;
       if (!item.sample) {
         const firstLine = inner.trim().split('\n').find(line => line.trim()) || '';
         item.sample = firstLine.replace(/\s+/g, ' ').trim().slice(0, 48);
       }
       tags.set(normalized, item);
+    };
+
+    const openRe = new RegExp(`<(${TAG_NAME_PATTERN})(?:[ \\t][^>]*)?>`, 'g');
+    let match;
+
+    while ((match = openRe.exec(mes)) !== null) {
+      const name = match[1];
+      const normalized = normalizeTagName(name);
+      const closeRe = new RegExp(`</${escapeRegExp(name)}[^>]*>`, 'i');
+      const close = closeRe.exec(mes.slice(openRe.lastIndex));
+      const end = close ? openRe.lastIndex + close.index + close[0].length : match.index + match[0].length;
+      const inner = close ? mes.slice(openRe.lastIndex, openRe.lastIndex + close.index) : '';
+
+      if (normalized === 'bbi_image') {
+        imageBlocks += 1;
+        if (close) openRe.lastIndex = end;
+        continue;
+      }
+      if (HTML_TAG_NAMES.has(normalized)) continue;
+      // 思维链/状态块整块跳过（里面的示例标签不参与清单）；正文容器则继续往里扫描
+      if (isMetaTagName(name, new Set()) && close) openRe.lastIndex = end;
+
+      registerTag(name, inner, match.index, end);
+    }
+
+    const closeOnlyRe = new RegExp(`</(${TAG_NAME_PATTERN})[^>]*>`, 'g');
+    while ((match = closeOnlyRe.exec(mes)) !== null) {
+      const name = match[1];
+      const pairedOpen = new RegExp(`<${escapeRegExp(name)}(?:[ \\t][^>]*)?>`, 'i').test(mes);
+      if (!pairedOpen) registerTag(name, '', match.index, match.index + match[0].length);
     }
   }
 
@@ -656,9 +683,9 @@ function scanTagInventory(input) {
 
 function suggestExclude(item, extraNames = new Set()) {
   if (BODY_TAG_NAMES.has(item.key)) return false;
-  if (item.containsStamp) return false;
-  if (item.containsImage && !isMetaTagName(item.name, extraNames)) return false;
   if (isMetaTagName(item.name, extraNames)) return true;
+  if (item.containsStamp) return false;
+  if (item.containsImage) return false;
   return item.edge;
 }
 
@@ -695,7 +722,7 @@ function openExportDialog(ctx, settings) {
     const bodyOptions = [
       `<label class="bbi-export-dialog__body-option">
         <input type="radio" name="bbi-body-tag" value="" ${hasDefaultBody ? '' : 'checked'}>
-        <span><b>自动识别</b><em>从时间行开始，首尾标签块自动裁掉（推荐）</em></span>
+        <span><b>自动识别</b><em>按标签块边界识别正文；正文里的时间行会保留（推荐）</em></span>
       </label>`,
       ...inventory.tags.map(item => `
         <label class="bbi-export-dialog__body-option">
@@ -714,7 +741,7 @@ function openExportDialog(ctx, settings) {
             ${item.sample ? `<span class="bbi-export-dialog__sample">${escapeHtml(item.sample)}</span>` : ''}
           </span>
         </label>`).join('')
-      : '<p class="bbi-export-dialog__empty">当前聊天的 AI 楼层里没有检测到成对标签，将直接按时间行截取正文。</p>';
+      : '<p class="bbi-export-dialog__empty">当前聊天的 AI 楼层里没有检测到标签，将按开头/结尾的元信息块清理正文。</p>';
 
     const overlay = document.createElement('div');
     overlay.id = DIALOG_ID;
@@ -901,14 +928,10 @@ function openExportDialog(ctx, settings) {
       const chosenBody = overlay.querySelector('input[name="bbi-body-tag"]:checked')?.value || '';
       const boxes = [...overlay.querySelectorAll('input[data-exclude]')];
       const excluded = boxes.filter(box => box.checked && !box.disabled).map(box => box.dataset.exclude);
-      const kept = boxes
-        .map(box => box.dataset.exclude)
-        .filter(key => !excluded.includes(key) && key !== chosenBody);
       finish({
         bodyOnly: true,
         bodyTag: chosenBody,
         excludeTags: excluded.join(', '),
-        keepTags: kept.join(', '),
         useUserTitle: userTitleToggle?.checked !== false,
         format,
         ...range,
@@ -1469,6 +1492,8 @@ function injectSettingsPanel() {
     const button = event.target.closest('[data-chip]');
     const input = panel.querySelector('input[data-setting="excludeTags"]');
     if (!button || !input) return;
+    event.preventDefault();
+    event.stopPropagation();
     input.value = toggleTagInList(input.value, button.dataset.chip);
     writeSetting('excludeTags', input.value.trim());
     renderPanelTagChips(panel, 'excludeTags');
