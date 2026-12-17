@@ -47,6 +47,7 @@ const DEFAULT_SETTINGS = {
   useUserTitle: true,
   format: 'docx',
   singleChapter: false,
+  txtPure: true,
 };
 
 /** 压缩后的最长边（px）。15cm 宽约等于 270DPI，够印刷级阅读。 */
@@ -772,6 +773,11 @@ function openExportDialog(ctx, settings) {
           <span>每层单独导出（单章一个文件，自动打包 ZIP）</span>
         </label>
 
+        <label class="bbi-export-dialog__switch">
+          <input type="checkbox" id="bbi-dialog-txt-pure" ${settings.txtPure === false ? '' : 'checked'}>
+          <span>TXT 仅正文（不写书名、统计、楼层标题、时间和导出时间）</span>
+        </label>
+
         <fieldset class="bbi-export-dialog__fields">
           <section class="bbi-export-dialog__section">
             <h4>1. 导出格式</h4>
@@ -833,6 +839,7 @@ function openExportDialog(ctx, settings) {
     const bodyOnly = overlay.querySelector('#bbi-dialog-body-only');
     const userTitleToggle = overlay.querySelector('#bbi-dialog-user-title');
     const singleToggle = overlay.querySelector('#bbi-dialog-single');
+    const txtPureToggle = overlay.querySelector('#bbi-dialog-txt-pure');
     const floorStart = overlay.querySelector('#bbi-floor-start');
     const floorEnd = overlay.querySelector('#bbi-floor-end');
     const rangeError = overlay.querySelector('.bbi-export-dialog__range-error');
@@ -931,13 +938,14 @@ function openExportDialog(ctx, settings) {
       const chosenFormat = overlay.querySelector('input[name="bbi-format"]:checked')?.value || 'docx';
       const format = ['docx', 'epub', 'txt'].includes(chosenFormat) ? chosenFormat : 'docx';
       const singleChapter = singleToggle?.checked === true;
+      const txtPure = txtPureToggle?.checked !== false;
       const range = readRange();
       if (!range) {
         rangeError.scrollIntoView({ block: 'nearest' });
         return;
       }
       if (!bodyOnly.checked) {
-        finish({ bodyOnly: false, useUserTitle: userTitleToggle?.checked !== false, format, singleChapter, ...range });
+        finish({ bodyOnly: false, useUserTitle: userTitleToggle?.checked !== false, format, singleChapter, txtPure, ...range });
         return;
       }
       const chosenBody = overlay.querySelector('input[name="bbi-body-tag"]:checked')?.value || '';
@@ -950,6 +958,7 @@ function openExportDialog(ctx, settings) {
         useUserTitle: userTitleToggle?.checked !== false,
         format,
         singleChapter,
+        txtPure,
         ...range,
       });
     });
@@ -1259,6 +1268,16 @@ function toTextBlocks(floor, options) {
   return blocks;
 }
 
+/** 纯净 TXT：去掉楼层头，只保留正文、JSON 和配图占位；多楼层之间空一行。 */
+function pureTextBlocks(floors, options) {
+  const result = [];
+  floors.forEach((floor, index) => {
+    if (index > 0) result.push({ type: 'separator' });
+    result.push(...toTextBlocks(floor, options).filter(block => block.type !== 'floor'));
+  });
+  return result;
+}
+
 function chapterTitle(floor, index) {
   return floor.userTitle || floor.name || `第${index}章`;
 }
@@ -1292,6 +1311,7 @@ async function exportAll() {
   const chosenFormat = ['docx', 'epub', 'txt'].includes(options.format) ? options.format : 'docx';
   const info = FORMAT_INFO[chosenFormat];
   const singleChapter = options.singleChapter === true;
+  const pureTxt = chosenFormat === 'txt' && options.txtPure !== false;
   busy = true;
   let exported = false;
   try {
@@ -1359,15 +1379,18 @@ async function exportAll() {
         const subtitle = floor.date || '';
         let chapterBytes;
         if (chosenFormat === 'txt') {
-          // 单章 TXT 的文件名已经包含章节信息；文件内部只保留正文，
-          // 避免标题、日期、角色名和导出时间堆在 JSON 等正文内容前面。
-          const bodyBlocks = toTextBlocks(floor, options).filter(block => block.type !== 'floor');
-          chapterBytes = buildTxt({
-            title: '',
-            subtitle: '',
-            blocks: bodyBlocks,
-            createdAt: null,
-          });
+          if (pureTxt) {
+            // 纯净 TXT：文件名保留章节信息，文件内部只放正文/JSON。
+            const bodyBlocks = toTextBlocks(floor, options).filter(block => block.type !== 'floor');
+            chapterBytes = buildTxt({ title: '', subtitle: '', blocks: bodyBlocks, createdAt: null });
+          } else {
+            chapterBytes = buildTxt({
+              title: chapterTitleText,
+              subtitle,
+              blocks: toTextBlocks(floor, options),
+              createdAt: now,
+            });
+          }
           stats.images += floor.imageCount;
         } else {
           const result = toDocBlocks([floor], assets, options);
@@ -1385,7 +1408,7 @@ async function exportAll() {
       downloadMime = 'application/zip';
     } else {
       if (chosenFormat === 'txt') {
-        blocks = floors.flatMap(floor => toTextBlocks(floor, options));
+        blocks = pureTxt ? pureTextBlocks(floors, options) : floors.flatMap(floor => toTextBlocks(floor, options));
         stats.images = floors.reduce((sum, floor) => sum + floor.imageCount, 0);
       } else {
         const result = toDocBlocks(floors, assets, options);
@@ -1397,7 +1420,9 @@ async function exportAll() {
       bytes = chosenFormat === 'epub'
         ? buildEpub({ title, subtitle, blocks, createdAt: now, themeColors: readThemeColors(ctx) })
         : chosenFormat === 'txt'
-          ? buildTxt({ title, subtitle, blocks, createdAt: now })
+          ? pureTxt
+            ? buildTxt({ title: '', subtitle: '', blocks, createdAt: null })
+            : buildTxt({ title, subtitle, blocks, createdAt: now })
           : buildDocx({ title, subtitle, blocks, createdAt: now });
       filename = `柏宝绘_${safeFileName(characterName)}_图文_${formatStamp(now)}${info.ext}`;
       downloadMime = info.mime;
@@ -1762,6 +1787,7 @@ export {
   pickImageEntry,
   promptHash,
   promptText,
+  pureTextBlocks,
   readSettings,
   scanTagInventory,
   selectFloorRange,

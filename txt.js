@@ -68,6 +68,10 @@ export function buildTxt({ title, subtitle = '', blocks = [], createdAt = new Da
       if (header) lines.push(`\n${header}`);
       continue;
     }
+    if (block.type === 'separator') {
+      lines.push('');
+      continue;
+    }
     if (block.type === 'text') {
       const body = plainText(block.text);
       if (body) lines.push(body);
