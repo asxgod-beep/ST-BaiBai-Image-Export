@@ -21,8 +21,9 @@
  * 再以 base64 之外的原生二进制写进 docx（docx 内部本来就是 ZIP，不需要再编码）。
  */
 
-import { buildDocx, sanitizeColor, sanitizeMessageText } from './docx.js';
+import { buildDocx, sanitizeColor, sanitizeMessageText, zipStore } from './docx.js';
 import { buildEpub } from './epub.js';
+import { buildTxt } from './txt.js';
 
 const SETTINGS_KEY = 'baibai_image_export';
 const PANEL_ID = 'bbi-export-panel';
@@ -31,6 +32,7 @@ const RUN_BUTTON_ID = 'bbi-export-run';
 const STATUS_ID = 'bbi-export-status';
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const EPUB_MIME = 'application/epub+zip';
+const TXT_MIME = 'text/plain;charset=utf-8';
 
 /** 与柏宝绘默认设置保持同一套「清晰阅读」取向：提示词默认不导出，图片默认压缩。 */
 const DEFAULT_SETTINGS = {
@@ -44,6 +46,7 @@ const DEFAULT_SETTINGS = {
   excludeTags: '',
   useUserTitle: true,
   format: 'docx',
+  singleChapter: false,
 };
 
 /** 压缩后的最长边（px）。15cm 宽约等于 270DPI，够印刷级阅读。 */
@@ -761,7 +764,12 @@ function openExportDialog(ctx, settings) {
 
         <label class="bbi-export-dialog__switch">
           <input type="checkbox" id="bbi-dialog-user-title" ${settings.useUserTitle === false ? '' : 'checked'}>
-          <span>用用户发言生成 EPUB 章节名（关闭后只显示第 N 章）</span>
+          <span>用用户发言生成章节名（关闭后只显示第 N 章）</span>
+        </label>
+
+        <label class="bbi-export-dialog__switch">
+          <input type="checkbox" id="bbi-dialog-single" ${settings.singleChapter ? 'checked' : ''}>
+          <span>每层单独导出（单章一个文件，自动打包 ZIP）</span>
         </label>
 
         <fieldset class="bbi-export-dialog__fields">
@@ -775,6 +783,10 @@ function openExportDialog(ctx, settings) {
               <label class="bbi-export-dialog__choice">
                 <input type="radio" name="bbi-format" value="epub" ${settings.format === 'epub' ? 'checked' : ''}>
                 <span><b>EPUB</b><em>.epub · 手机阅读器/电纸书，流式翻页</em></span>
+              </label>
+              <label class="bbi-export-dialog__choice">
+                <input type="radio" name="bbi-format" value="txt" ${settings.format === 'txt' ? 'checked' : ''}>
+                <span><b>TXT</b><em>.txt · 纯文本，备忘录/编辑器可读；配图位置留占位标记</em></span>
               </label>
             </div>
           </section>
@@ -820,6 +832,7 @@ function openExportDialog(ctx, settings) {
 
     const bodyOnly = overlay.querySelector('#bbi-dialog-body-only');
     const userTitleToggle = overlay.querySelector('#bbi-dialog-user-title');
+    const singleToggle = overlay.querySelector('#bbi-dialog-single');
     const floorStart = overlay.querySelector('#bbi-floor-start');
     const floorEnd = overlay.querySelector('#bbi-floor-end');
     const rangeError = overlay.querySelector('.bbi-export-dialog__range-error');
@@ -915,14 +928,16 @@ function openExportDialog(ctx, settings) {
     overlay.querySelector('[data-action="backdrop"]')?.addEventListener('click', () => finish(null));
     overlay.querySelector('[data-action="cancel"]')?.addEventListener('click', () => finish(null));
     overlay.querySelector('[data-action="confirm"]')?.addEventListener('click', () => {
-      const format = overlay.querySelector('input[name="bbi-format"]:checked')?.value === 'epub' ? 'epub' : 'docx';
+      const chosenFormat = overlay.querySelector('input[name="bbi-format"]:checked')?.value || 'docx';
+      const format = ['docx', 'epub', 'txt'].includes(chosenFormat) ? chosenFormat : 'docx';
+      const singleChapter = singleToggle?.checked === true;
       const range = readRange();
       if (!range) {
         rangeError.scrollIntoView({ block: 'nearest' });
         return;
       }
       if (!bodyOnly.checked) {
-        finish({ bodyOnly: false, useUserTitle: userTitleToggle?.checked !== false, format, ...range });
+        finish({ bodyOnly: false, useUserTitle: userTitleToggle?.checked !== false, format, singleChapter, ...range });
         return;
       }
       const chosenBody = overlay.querySelector('input[name="bbi-body-tag"]:checked')?.value || '';
@@ -934,6 +949,7 @@ function openExportDialog(ctx, settings) {
         excludeTags: excluded.join(', '),
         useUserTitle: userTitleToggle?.checked !== false,
         format,
+        singleChapter,
         ...range,
       });
     });
@@ -1222,6 +1238,36 @@ function toDocBlocks(floors, assets, options) {
   return { blocks, stats };
 }
 
+/** TXT 不嵌入二进制图片；图片位置写成占位标记，正文顺序保持不变。 */
+function toTextBlocks(floor, options) {
+  const blocks = [{
+    type: 'floor',
+    name: options.showFloorName ? floor.name : '',
+    meta: options.showTime ? floor.date : '',
+    index: floor.ordinal,
+    userTitle: floor.userTitle || '',
+    hidden: !options.showFloorName,
+  }];
+
+  for (const item of floor.blocks) {
+    if (item.type === 'text') {
+      blocks.push({ type: 'text', text: item.text });
+      continue;
+    }
+    blocks.push({ type: 'image', caption: options.includePrompt ? promptText(item.rawTag) : '' });
+  }
+  return blocks;
+}
+
+function chapterTitle(floor, index) {
+  return floor.userTitle || floor.name || `第${index}章`;
+}
+
+function chapterFileName(floor, index, ext) {
+  const padded = String(index).padStart(3, '0');
+  return `chapters/第${padded}章_${safeFileName(chapterTitle(floor, index))}${ext}`;
+}
+
 async function exportAll() {
   if (busy) {
     toast('info', '上一次导出还在处理，请等它完成后再点。');
@@ -1238,12 +1284,18 @@ async function exportAll() {
   if (!choice) return;
 
   const options = { ...settings, ...choice };
-  const format = options.format === 'epub' ? 'epub' : 'docx';
-  const formatLabel = format === 'epub' ? 'EPUB' : 'Word';
+  const FORMAT_INFO = {
+    docx: { label: 'Word', ext: '.docx', mime: DOCX_MIME },
+    epub: { label: 'EPUB', ext: '.epub', mime: EPUB_MIME },
+    txt: { label: 'TXT', ext: '.txt', mime: TXT_MIME },
+  };
+  const chosenFormat = ['docx', 'epub', 'txt'].includes(options.format) ? options.format : 'docx';
+  const info = FORMAT_INFO[chosenFormat];
+  const singleChapter = options.singleChapter === true;
   busy = true;
   let exported = false;
   try {
-    updateProgress(`正在导出 ${formatLabel}`, '正在收集楼层…', -1);
+    updateProgress(`正在导出 ${info.label}`, '正在收集楼层…', -1);
     setBusyUi(true, '正在收集楼层…');
     // 让进度条先渲染出来，再开始同步扫描楼层
     await new Promise(resolve => setTimeout(resolve, 30));
@@ -1267,8 +1319,8 @@ async function exportAll() {
     const assets = new Map();
     let loaded = 0;
 
-    if (uniquePaths.length) {
-      updateProgress(`正在导出 ${formatLabel}`, `正在读取配图 0/${uniquePaths.length}`, 10);
+    if (chosenFormat !== 'txt' && uniquePaths.length) {
+      updateProgress(`正在导出 ${info.label}`, `正在读取配图 0/${uniquePaths.length}`, 10);
       setBusyUi(true, `正在读取配图 0/${uniquePaths.length}`);
       await mapLimit(uniquePaths, FETCH_CONCURRENCY, async path => {
         try {
@@ -1279,40 +1331,86 @@ async function exportAll() {
         } finally {
           loaded += 1;
           const percent = 10 + Math.round((loaded / uniquePaths.length) * 65);
-          updateProgress(`正在导出 ${formatLabel}`, `正在读取配图 ${loaded}/${uniquePaths.length}`, percent);
+          updateProgress(`正在导出 ${info.label}`, `正在读取配图 ${loaded}/${uniquePaths.length}`, percent);
           setBusyUi(true, `正在读取配图 ${loaded}/${uniquePaths.length}`);
         }
       });
     } else {
-      updateProgress(`正在导出 ${formatLabel}`, '正在整理正文…', 60);
+      updateProgress(`正在导出 ${info.label}`, '正在整理正文…', 60);
     }
-
-    updateProgress(`正在打包 ${formatLabel}`, '正在生成文档…', 82);
-    setBusyUi(true, format === 'epub' ? '正在生成 EPUB…' : '正在生成 Word…');
-    // 打包是同步的，先让 82% 那一帧画出来，避免进度条卡在上一段
-    await new Promise(resolve => setTimeout(resolve, 30));
-    const { blocks, stats } = toDocBlocks(floors, assets, options);
 
     const now = new Date();
     const characterName = String(ctx.name2 || '').trim() || floors[0]?.name || '聊天';
     const title = `${characterName} · 图文导出`;
-    const subtitle = `${stats.floors} 个 AI 楼层 · ${stats.images} 张配图 · ${formatDateTime(now)}`;
+    const stats = { floors: floors.length, images: 0, failed: 0 };
+    let blocks;
+    let bytes;
+    let filename;
+    let downloadMime;
 
-    const bytes = format === 'epub'
-      ? buildEpub({ title, subtitle, blocks, createdAt: now, themeColors: readThemeColors(ctx) })
-      : buildDocx({ title, subtitle, blocks, createdAt: now });
-    const extension = format === 'epub' ? '.epub' : '.docx';
-    const filename = `柏宝绘_${safeFileName(characterName)}_图文_${formatStamp(now)}${extension}`;
-    updateProgress(`正在导出 ${formatLabel}`, '正在交给浏览器下载…', 96);
-    await new Promise(resolve => setTimeout(resolve, 20));
-    downloadFile(bytes, filename, format === 'epub' ? EPUB_MIME : DOCX_MIME);
-    exported = true;
-    updateProgress(`已生成 ${formatLabel}`, filename, 100);
+    if (singleChapter) {
+      const entries = [];
+      updateProgress('正在打包 ZIP', '正在生成单章文件…', 82);
+      setBusyUi(true, chosenFormat === 'txt' ? '正在生成 TXT…' : `正在生成 ${info.label}…`);
+      await new Promise(resolve => setTimeout(resolve, 30));
 
-    if (stats.failed) {
-      toast('warning', `已导出 ${stats.floors} 个 AI 楼层、${stats.images} 张配图（${formatLabel}）；${stats.failed} 张图片读取失败已跳过。`);
+      floors.forEach((floor, index) => {
+        const chapterTitleText = chapterTitle(floor, index + 1);
+        const subtitle = floor.date || '';
+        let chapterBytes;
+        if (chosenFormat === 'txt') {
+          chapterBytes = buildTxt({
+            title: chapterTitleText,
+            subtitle,
+            blocks: toTextBlocks(floor, options),
+            createdAt: now,
+          });
+          stats.images += floor.imageCount;
+        } else {
+          const result = toDocBlocks([floor], assets, options);
+          stats.images += result.stats.images;
+          stats.failed += result.stats.failed;
+          chapterBytes = chosenFormat === 'epub'
+            ? buildEpub({ title: chapterTitleText, subtitle, blocks: result.blocks, createdAt: now, themeColors: readThemeColors(ctx) })
+            : buildDocx({ title: chapterTitleText, subtitle, blocks: result.blocks, createdAt: now });
+        }
+        entries.push({ name: chapterFileName(floor, index + 1, info.ext), data: chapterBytes });
+      });
+
+      bytes = zipStore(entries, now);
+      filename = `柏宝绘_${safeFileName(characterName)}_单章_${formatStamp(now)}.zip`;
+      downloadMime = 'application/zip';
     } else {
-      toast('success', `已导出 ${stats.floors} 个 AI 楼层、${stats.images} 张配图（${formatLabel}）。`);
+      if (chosenFormat === 'txt') {
+        blocks = floors.flatMap(floor => toTextBlocks(floor, options));
+        stats.images = floors.reduce((sum, floor) => sum + floor.imageCount, 0);
+      } else {
+        const result = toDocBlocks(floors, assets, options);
+        blocks = result.blocks;
+        stats.images = result.stats.images;
+        stats.failed = result.stats.failed;
+      }
+      const subtitle = `${stats.floors} 个 AI 楼层 · ${stats.images} 张配图 · ${formatDateTime(now)}`;
+      bytes = chosenFormat === 'epub'
+        ? buildEpub({ title, subtitle, blocks, createdAt: now, themeColors: readThemeColors(ctx) })
+        : chosenFormat === 'txt'
+          ? buildTxt({ title, subtitle, blocks, createdAt: now })
+          : buildDocx({ title, subtitle, blocks, createdAt: now });
+      filename = `柏宝绘_${safeFileName(characterName)}_图文_${formatStamp(now)}${info.ext}`;
+      downloadMime = info.mime;
+    }
+
+    updateProgress(`正在导出 ${info.label}`, '正在交给浏览器下载…', 96);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    downloadFile(bytes, filename, downloadMime);
+    exported = true;
+    updateProgress(`已生成 ${info.label}`, filename, 100);
+
+    const scopeLabel = singleChapter ? '单章文件（打包 ZIP）' : info.label;
+    if (stats.failed) {
+      toast('warning', `已导出 ${stats.floors} 个 AI 楼层、${stats.images} 张配图（${scopeLabel}）；${stats.failed} 张图片读取失败已跳过。`);
+    } else {
+      toast('success', `已导出 ${stats.floors} 个 AI 楼层、${stats.images} 张配图（${scopeLabel}）。`);
     }
     if (typeof window.toastr?.info === 'function') {
       window.toastr.info(`文件：${filename}`, '柏宝绘 · 图文导出', { timeOut: 6000 });
@@ -1335,7 +1433,7 @@ function setBusyUi(running, text) {
   const button = document.getElementById(RUN_BUTTON_ID);
   if (button) {
     button.disabled = running;
-    button.textContent = running ? text || '导出中…' : '导出 Word / EPUB';
+    button.textContent = running ? text || '导出中…' : '导出 Word / EPUB / TXT';
   }
   const status = document.getElementById(STATUS_ID);
   if (status) status.textContent = text || '';
@@ -1448,7 +1546,7 @@ function injectSettingsPanel() {
   panel.innerHTML = `
     <div class="bbi-export-panel__head">
       <b>柏宝绘 · 图文导出</b>
-      <span>把当前聊天里选定楼层的正文与配图导出成 Word 或 EPUB</span>
+      <span>把当前聊天里选定楼层的正文与配图导出成 Word、EPUB 或 TXT</span>
     </div>
     <div class="bbi-export-panel__options">
       <label><input type="checkbox" data-setting="bodyOnly"> 只导出正文（自动去掉思维链、吐槽、状态块）</label>
@@ -1469,7 +1567,7 @@ function injectSettingsPanel() {
       <label><input type="checkbox" data-setting="compressImages"> 压缩图片以减小文档体积（推荐）</label>
     </div>
     <div class="bbi-export-panel__actions">
-      <button id="${RUN_BUTTON_ID}" class="menu_button" type="button">导出 Word / EPUB</button>
+      <button id="${RUN_BUTTON_ID}" class="menu_button" type="button">导出 Word / EPUB / TXT</button>
       <span id="${STATUS_ID}" class="bbi-export-status"></span>
     </div>
   `;
@@ -1526,7 +1624,7 @@ function injectMenuButton() {
   link.id = MENU_ITEM_ID;
   link.className = 'list-group-item';
   link.href = '#';
-  link.title = '把当前聊天的 AI 楼层（正文 + 柏宝绘配图）导出为 Word 或 EPUB';
+  link.title = '把当前聊天的 AI 楼层（正文 + 柏宝绘配图）导出为 Word、EPUB 或 TXT';
   link.innerHTML = '<i class="fa-solid fa-file-word"></i><span>导出图文</span>';
   link.addEventListener('click', event => {
     event.preventDefault();

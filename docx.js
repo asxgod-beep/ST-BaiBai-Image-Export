@@ -74,7 +74,7 @@ export function zipStore(entries, date = new Date()) {
     const lv = new DataView(local.buffer);
     lv.setUint32(0, 0x04034b50, true); // local file header
     lv.setUint16(4, 20, true); // version needed
-    lv.setUint16(6, 0, true); // flags
+    lv.setUint16(6, 0x0800, true); // flags: UTF-8 文件名
     lv.setUint16(8, 0, true); // method: store
     lv.setUint16(10, time, true);
     lv.setUint16(12, day, true);
@@ -91,7 +91,7 @@ export function zipStore(entries, date = new Date()) {
     cv.setUint32(0, 0x02014b50, true); // central directory header
     cv.setUint16(4, 20, true); // version made by
     cv.setUint16(6, 20, true); // version needed
-    cv.setUint16(8, 0, true);
+    cv.setUint16(8, 0x0800, true); // flags: UTF-8 文件名
     cv.setUint16(10, 0, true);
     cv.setUint16(12, time, true);
     cv.setUint16(14, day, true);
