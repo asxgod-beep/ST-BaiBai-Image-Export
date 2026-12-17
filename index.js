@@ -23,7 +23,7 @@
 
 import { buildDocx, sanitizeColor, sanitizeMessageText, zipStore } from './docx.js';
 import { buildEpub } from './epub.js';
-import { buildTxt } from './txt.js';
+import { buildTxt, comicPageToText, convertComicText, splitComicText } from './txt.js';
 
 const SETTINGS_KEY = 'baibai_image_export';
 const PANEL_ID = 'bbi-export-panel';
@@ -769,7 +769,7 @@ function openExportDialog(ctx, settings) {
 
         <label class="bbi-export-dialog__switch">
           <input type="checkbox" id="bbi-dialog-single" ${settings.singleChapter ? 'checked' : ''}>
-          <span>每层单独导出（单章一个文件，自动打包 ZIP）</span>
+          <span>每层单独导出（TXT 遇到漫画 JSON 时按页拆分，自动打包 ZIP）</span>
         </label>
 
         <fieldset class="bbi-export-dialog__fields">
@@ -1238,25 +1238,85 @@ function toDocBlocks(floors, assets, options) {
   return { blocks, stats };
 }
 
-/** TXT 不嵌入二进制图片；图片位置写成占位标记，正文顺序保持不变。 */
-function toTextBlocks(floor, options) {
-  const blocks = [{
+function textFloorHeader(floor, options) {
+  return {
     type: 'floor',
     name: options.showFloorName ? floor.name : '',
     meta: options.showTime ? floor.date : '',
     index: floor.ordinal,
     userTitle: floor.userTitle || '',
     hidden: !options.showFloorName,
-  }];
+  };
+}
+
+/** TXT 不嵌入二进制图片；图片位置写成占位标记，正文顺序保持不变。 */
+function toTextBlocks(floor, options) {
+  const blocks = [textFloorHeader(floor, options)];
 
   for (const item of floor.blocks) {
     if (item.type === 'text') {
-      blocks.push({ type: 'text', text: item.text });
+      blocks.push({ type: 'text', text: convertComicText(item.text, { includePrompts: options.includePrompt }) });
       continue;
     }
     blocks.push({ type: 'image', caption: options.includePrompt ? promptText(item.rawTag) : '' });
   }
   return blocks;
+}
+
+/**
+ * 单章 TXT 模式：普通楼层是一个文件；漫画 JSON 的 pages 按页拆成多个文件。
+ * 图片占位、JSON 前后的说明文字会跟随当前页/最后一页，避免丢失顺序。
+ */
+function floorTextUnits(floor, floorIndex, options) {
+  const makeUnit = () => ({
+    floor,
+    floorIndex,
+    pageNumber: null,
+    title: chapterTitle(floor, floorIndex),
+    subtitle: floor.date || '',
+    blocks: [textFloorHeader(floor, options)],
+  });
+
+  let unit = makeUnit();
+  const units = [unit];
+  let currentHasComicPage = false;
+
+  for (const item of floor.blocks) {
+    if (item.type !== 'text') {
+      unit.blocks.push({ type: 'image', caption: options.includePrompt ? promptText(item.rawTag) : '' });
+      continue;
+    }
+
+    const parts = splitComicText(item.text, { includePrompts: options.includePrompt });
+    for (const part of parts) {
+      if (part.type === 'prose') {
+        if (part.text.trim()) unit.blocks.push({ type: 'text', text: part.text });
+        continue;
+      }
+
+      if (currentHasComicPage) {
+        unit = makeUnit();
+        units.push(unit);
+      }
+      currentHasComicPage = true;
+
+      part.pages.forEach((page, pageIndex) => {
+        if (pageIndex > 0) {
+          unit = makeUnit();
+          units.push(unit);
+        }
+        const pageNumber = Number(page.page) || pageIndex + 1;
+        unit.pageNumber = pageNumber;
+        unit.title = `${chapterTitle(floor, floorIndex)} · 第${pageNumber}页`;
+        unit.blocks.push({
+          type: 'text',
+          text: comicPageToText(page, pageNumber, { includePrompts: options.includePrompt }),
+        });
+      });
+    }
+  }
+
+  return units.filter(entry => entry.blocks.length > 1);
 }
 
 function chapterTitle(floor, index) {
@@ -1266,6 +1326,13 @@ function chapterTitle(floor, index) {
 function chapterFileName(floor, index, ext) {
   const padded = String(index).padStart(3, '0');
   return `chapters/第${padded}章_${safeFileName(chapterTitle(floor, index))}${ext}`;
+}
+
+function textUnitFileName(unit, ext) {
+  const base = chapterFileName(unit.floor, unit.floorIndex, ext);
+  if (!unit.pageNumber) return base;
+  const page = String(unit.pageNumber).padStart(3, '0');
+  return base.replace(new RegExp(`${ext.replace('.', '\\.')}$`), `_第${page}页${ext}`);
 }
 
 async function exportAll() {
@@ -1342,7 +1409,7 @@ async function exportAll() {
     const now = new Date();
     const characterName = String(ctx.name2 || '').trim() || floors[0]?.name || '聊天';
     const title = `${characterName} · 图文导出`;
-    const stats = { floors: floors.length, images: 0, failed: 0 };
+    const stats = { floors: floors.length, images: 0, failed: 0, files: 0 };
     let blocks;
     let bytes;
     let filename;
@@ -1355,26 +1422,34 @@ async function exportAll() {
       await new Promise(resolve => setTimeout(resolve, 30));
 
       floors.forEach((floor, index) => {
-        const chapterTitleText = chapterTitle(floor, index + 1);
+        const floorIndex = index + 1;
+        const chapterTitleText = chapterTitle(floor, floorIndex);
         const subtitle = floor.date || '';
-        let chapterBytes;
+
         if (chosenFormat === 'txt') {
-          chapterBytes = buildTxt({
-            title: chapterTitleText,
-            subtitle,
-            blocks: toTextBlocks(floor, options),
-            createdAt: now,
-          });
+          const units = floorTextUnits(floor, floorIndex, options);
           stats.images += floor.imageCount;
-        } else {
-          const result = toDocBlocks([floor], assets, options);
-          stats.images += result.stats.images;
-          stats.failed += result.stats.failed;
-          chapterBytes = chosenFormat === 'epub'
-            ? buildEpub({ title: chapterTitleText, subtitle, blocks: result.blocks, createdAt: now, themeColors: readThemeColors(ctx) })
-            : buildDocx({ title: chapterTitleText, subtitle, blocks: result.blocks, createdAt: now });
+          for (const unit of units) {
+            const chapterBytes = buildTxt({
+              title: unit.title,
+              subtitle: unit.subtitle,
+              blocks: unit.blocks,
+              createdAt: now,
+            });
+            entries.push({ name: textUnitFileName(unit, info.ext), data: chapterBytes });
+          }
+          stats.files += units.length;
+          return;
         }
-        entries.push({ name: chapterFileName(floor, index + 1, info.ext), data: chapterBytes });
+
+        const result = toDocBlocks([floor], assets, options);
+        stats.images += result.stats.images;
+        stats.failed += result.stats.failed;
+        const chapterBytes = chosenFormat === 'epub'
+          ? buildEpub({ title: chapterTitleText, subtitle, blocks: result.blocks, createdAt: now, themeColors: readThemeColors(ctx) })
+          : buildDocx({ title: chapterTitleText, subtitle, blocks: result.blocks, createdAt: now });
+        entries.push({ name: chapterFileName(floor, floorIndex, info.ext), data: chapterBytes });
+        stats.files += 1;
       });
 
       bytes = zipStore(entries, now);
@@ -1406,7 +1481,9 @@ async function exportAll() {
     exported = true;
     updateProgress(`已生成 ${info.label}`, filename, 100);
 
-    const scopeLabel = singleChapter ? '单章文件（打包 ZIP）' : info.label;
+    const scopeLabel = singleChapter
+      ? `ZIP，共 ${stats.files || floors.length} 个文件`
+      : info.label;
     if (stats.failed) {
       toast('warning', `已导出 ${stats.floors} 个 AI 楼层、${stats.images} 张配图（${scopeLabel}）；${stats.failed} 张图片读取失败已跳过。`);
     } else {
@@ -1752,6 +1829,7 @@ function init() {
 export {
   collectFloors,
   extractBody,
+  floorTextUnits,
   findImageTags,
   isAiStoryMessage,
   openExportDialog,
@@ -1763,5 +1841,6 @@ export {
   scanTagInventory,
   selectFloorRange,
   suggestExclude,
+  textUnitFileName,
   toggleTagInList,
 };
